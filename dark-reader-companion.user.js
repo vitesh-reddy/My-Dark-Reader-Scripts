@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Dark Reader Companion
 // @namespace    vitesh-reddy
-// @version      2.4.0
-// @description  Fills the gaps in Dark Reader's dynamic theme on any site: stylesheets it can't read, a fallback style that never clears, var() colours it skips, @keyframes it never recolours, white SVG control bodies, and text it leaves unreadable. Leaves a page as it was while Dark Reader is off.
+// @version      2.5.2
+// @description  Fills the gaps in Dark Reader's dynamic theme on any site: stylesheets it can't read, a fallback style that never clears, var() colours it skips, @keyframes it never recolours, white SVG control bodies, and text it leaves unreadable, and inverted canvases (Google Docs, Sheets) mapped to the theme's colours. Leaves a page as it was while Dark Reader is off.
 // @match        *://*/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
@@ -898,6 +898,12 @@
     }
 
     async function handleUnreadableLink(link, record) {
+        // An empty override style means Dark Reader read the sheet and found no colours in it, such as a
+        // web-font stylesheet, so there is nothing to fetch.
+        if (darkReaderSyncFor(link) === 'empty') {
+            record.state = 'shadow';
+            return;
+        }
         record.state = 'pending';
         const text = await loadSheetText(link.href);
         if (!link.isConnected || !isDarkReaderDark()) {
@@ -1017,6 +1023,132 @@
         if (!isDarkReaderDark()) return;
         const fallback = document.querySelector('style.darkreader--fallback');
         if (fallback && fallback.textContent.trim()) fallback.textContent = '';
+    }
+
+    // ------------------------------------------------ inverted elements
+    // What a page draws on a <canvas>, such as the page of Google Docs or the grid of Google Sheets, is
+    // pixels Dark Reader can't recolour, so its site fixes invert those elements with
+    // `invert(100%) hue-rotate(180deg) contrast(90%)` (buildInversionRules in inject/index.js). That turns
+    // white paper near-black. The companion gives the elements of that rule an SVG colour matrix instead:
+    // the same invert and hue-rotate(180deg) as Chrome computes them, then a stretch that puts the dark end
+    // on Dark Reader's background colour and the light end on its text colour, so paper becomes the theme's
+    // background and ink becomes its text, tint included. Elements whose children Dark Reader inverts back
+    // (`X > *`) keep Dark Reader's filter, since the companion's map wouldn't cancel out.
+
+    const CANVAS_FILTER_ID = 'drc-canvas-filter';
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    // CSS hue-rotate(180deg), from the luminance weights in the Filter Effects spec.
+    const HUE_ROTATE_180 = [[-0.574, 1.43, 0.144], [0.426, 0.43, 0.144], [0.426, 1.43, -0.856]];
+    let canvasSvg = null;
+    let canvasSheet = null;
+    let canvasKey = '';
+
+    // feColorMatrix values. invert then hue-rotate(180deg) is 1 - H*colour, and the stretch
+    // background + (text - background) * x makes it out = text - (text - background) * H*colour, per channel.
+    function canvasMatrix(background, text) {
+        const bg = [background.r, background.g, background.b].map((v) => v / 255);
+        const fg = [text.r, text.g, text.b].map((v) => v / 255);
+        const rows = [0, 1, 2].map((k) => {
+            const span = fg[k] - bg[k];
+            return [...HUE_ROTATE_180[k].map((v) => +(-v * span).toFixed(4)), 0, +fg[k].toFixed(4)];
+        });
+        rows.push([0, 0, 0, 1, 0]);
+        return rows.flat().join(' ');
+    }
+
+    const CANVAS_SELECTOR = /(?:^|[\s>+~])canvas(?:[.#:[][^\s>+~]*)?$/i;
+    const PSEUDO_ELEMENT = /::?(?:before|after|placeholder|marker|selection|first-line|first-letter|backdrop)\b/i;
+
+    // A selector that matches at least one element of 4000 px² or more, such as a formula bar. Icons are
+    // left on Dark Reader's own filter: at their size it looks the same, and an SVG filter on every icon
+    // makes scrolling slower.
+    function matchesLargeSurface(selector) {
+        let list;
+        try {
+            list = document.querySelectorAll(selector);
+        } catch (e) {
+            return false;
+        }
+        let n = 0;
+        for (const el of list) {
+            if (++n > 50) break;
+            const rect = el.getBoundingClientRect();
+            if (rect.width * rect.height >= 4000) return true;
+        }
+        return false;
+    }
+
+    // The selectors to give the colour map: only on a page whose canvases Dark Reader inverts, those
+    // canvases and the large surfaces of the same inversion rules, so they match. Rules are taken only when
+    // they invert with a contrast step, and never for elements whose children Dark Reader inverts back.
+    function invertedCanvasSelectors() {
+        const style = document.querySelector('style.darkreader--invert');
+        const rules = style && style.sheet ? readableRules(style.sheet) : null;
+        const inverted = [];
+        const countered = new Set();
+        const visit = (list) => {
+            for (const rule of list || []) {
+                if (rule instanceof CSSStyleRule) {
+                    const filter = rule.style.getPropertyValue('filter');
+                    if (!/invert\(/i.test(filter)) continue;
+                    for (const selector of splitTopLevel(rule.selectorText, ',')) {
+                        if (/>\s*\*$/.test(selector)) countered.add(selector.replace(/\s*>\s*\*$/, ''));
+                        else if (/contrast\(/i.test(filter)) inverted.push(selector);
+                    }
+                } else if (rule.cssRules) {
+                    visit(rule.cssRules);
+                }
+            }
+        };
+        visit(rules);
+        const candidates = inverted.filter((selector) => !countered.has(selector) && !PSEUDO_ELEMENT.test(selector));
+        const canvases = candidates.filter((selector) => CANVAS_SELECTOR.test(selector));
+        if (canvases.length === 0) return [];
+        const surfaces = candidates.filter((selector) => !CANVAS_SELECTOR.test(selector) && matchesLargeSurface(selector));
+        return [...canvases, ...surfaces];
+    }
+
+    function removeCanvasFilter() {
+        if (canvasSvg) canvasSvg.remove();
+        if (canvasSheet) canvasSheet.remove();
+        canvasSvg = null;
+        canvasSheet = null;
+        canvasKey = '';
+    }
+
+    function refreshCanvasFilter() {
+        if (!isDarkReaderDark()) return;
+        const selectors = invertedCanvasSelectors();
+        const background = parseColor(themeColor('--darkreader-neutral-background', '#181a1b'));
+        const text = parseColor(themeColor('--darkreader-neutral-text', '#e8e6e3'));
+        if (selectors.length === 0 || !background || !text || !document.body) {
+            removeCanvasFilter();
+            return;
+        }
+        const key = `${selectors.join(',')}|${darkReaderHex(background)}|${darkReaderHex(text)}`;
+        if (key === canvasKey && canvasSvg && canvasSvg.isConnected && canvasSheet && canvasSheet.isConnected) return;
+        canvasKey = key;
+        if (!canvasSvg || !canvasSvg.isConnected) {
+            canvasSvg = document.createElementNS(SVG_NS, 'svg');
+            canvasSvg.setAttribute('data-drc', 'canvas-filter');
+            canvasSvg.setAttribute('aria-hidden', 'true');
+            canvasSvg.setAttribute('width', '0');
+            canvasSvg.setAttribute('height', '0');
+            canvasSvg.style.position = 'absolute';
+            canvasSvg.style.pointerEvents = 'none';
+            const filter = document.createElementNS(SVG_NS, 'filter');
+            filter.setAttribute('id', CANVAS_FILTER_ID);
+            filter.setAttribute('color-interpolation-filters', 'sRGB');
+            filter.appendChild(document.createElementNS(SVG_NS, 'feColorMatrix'));
+            canvasSvg.appendChild(filter);
+            document.body.appendChild(canvasSvg);
+        }
+        const matrix = canvasSvg.querySelector('feColorMatrix');
+        matrix.setAttribute('type', 'matrix');
+        matrix.setAttribute('values', canvasMatrix(background, text));
+        // Same selectors under `html`, so the rule outranks Dark Reader's and both being !important is settled.
+        const css = `html :is(${selectors.join(', ')}) { filter: url("#${CANVAS_FILTER_ID}") !important; }`;
+        canvasSheet = updateStyle(canvasSheet, { class: 'stylus', 'data-drc': 'canvas' }, css);
     }
 
     // ------------------------------------------------- page-level checks
@@ -1397,6 +1529,7 @@
             lastDarkReaderRecheck = Date.now();
             if (!isDarkReaderDark()) return;
             refreshLayers();
+            refreshCanvasFilter();
             queuePageCheck(document.body);
         }, wait);
     }
@@ -1415,6 +1548,7 @@
             rescueAll();
             refreshLayers();
             flushRegistry();
+            refreshCanvasFilter();
             queuePageCheck(document.body);
         }, 250);
     }
@@ -1434,6 +1568,7 @@
         if (visibility) for (const el of offscreen) visibility.unobserve(el);
         offscreen.clear();
         restoreEmptyHrefLinks();
+        removeCanvasFilter();
         sources.clear();
         for (const el of document.querySelectorAll('[data-drc-watch]')) el.removeAttribute('data-drc-watch');
     }

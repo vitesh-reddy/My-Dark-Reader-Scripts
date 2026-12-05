@@ -12,6 +12,7 @@ A dark theme for Chrome that makes sites look like react.dev's dark mode. It has
 3. Click the Dark Reader icon, then "All settings", "Advanced" and "Import Settings", and pick `dark-reader-settings.json`. This replaces any Dark Reader settings already there.
 4. Click the Tampermonkey icon, then "Create a new script". Replace the template with the text of `dark-reader-companion.user.js` and save with Cmd+S (Ctrl+S on Windows).
 5. Dark Reader is on only for the sites in its list. Add a site with Alt+Shift+A, or from the Dark Reader icon.
+6. If Google Docs or Sheets look pure black and white, Dark Reader is using its built-in Filter setting for them, which inverts the whole page. On a Google doc, open the Dark Reader popup and switch off "Only for docs.google.com", so the page uses this theme.
 
 The first time the companion fetches a stylesheet from a new host, Tampermonkey asks for access. Choose "Always allow domain".
 
@@ -37,6 +38,7 @@ It runs on every site, acts only while Dark Reader's dark theme is on, and has n
 - `@keyframes` colours, which Dark Reader never changes.
 - Checkbox and radio bodies drawn in SVG, which stay white.
 - Text left under 3:1 contrast. Its colour is made lighter or darker, with the same hue, until it reaches 4.5:1.
+- Pages drawn on a `<canvas>`, such as Google Docs and Sheets. Dark Reader inverts those, which turns white paper near-black. The companion maps them so paper takes the theme background and text the theme text colour, with hues kept.
 
 Every colour the companion sets comes from Dark Reader's own colour mapping, so it follows whatever theme Dark Reader has. With Dark Reader off, it removes everything it added.
 
